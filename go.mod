@@ -3,10 +3,10 @@ module github.com/kianooshaz/goup
 go 1.27
 
 require (
-	github.com/charmbracelet/bubbles v1.0.0
-	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
-	golang.org/x/mod v0.41.0
+	github.com/charmbracelet/bubbles v1.0.1
+	github.com/charmbracelet/bubbletea v1.3.11
+	github.com/charmbracelet/lipgloss v1.1.1
+	golang.org/x/mod v0.44.0
 )
 
 require (
