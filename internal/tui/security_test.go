@@ -158,7 +158,7 @@ func TestSummarizeAndRender(t *testing.T) {
 	}
 
 	rendered := s.Render()
-	if !strings.Contains(rendered, "2 security fixes") {
+	if !strings.Contains(rendered, "2 vulnerable dependencies") {
 		t.Errorf("render missing count: %q", rendered)
 	}
 	if !strings.Contains(rendered, "could not be checked") {
@@ -283,7 +283,7 @@ func TestListViewSecurityFirstOrdering(t *testing.T) {
 	}
 
 	view := m.listView()
-	if !strings.Contains(view, "1 security fixes") {
+	if !strings.Contains(view, "1 vulnerable dependency") {
 		t.Errorf("list header missing security summary: %q", view)
 	}
 	if !strings.Contains(view, "HIGH") {

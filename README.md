@@ -86,9 +86,9 @@ The selected directory must contain a `go.mod` file. Interactive operation requi
 | `s` | Show skipped dependencies (when any exist) |
 | `Enter` | Continue to review or start upgrades |
 | `q` / `Esc` | Quit, clear search, or return from the detail view |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Quit everywhere, cancelling a running upgrade during processing |
 
-After confirmation, `goup` runs `go get` for each selected dependency and then runs `go mod tidy`. Upgrade failures are reported individually while processing continues for the remaining selections.
+After confirmation, `goup` downloads all selected target versions concurrently with a single `go mod download -json` invocation (Go downloads the listed modules in parallel), then applies each successful module with `go get` and runs `go mod tidy` once (only when at least one upgrade succeeded). Upgrade failures—including per-module download failures reported in the JSON stream—are isolated and reported individually while processing continues for the remaining selections. Applying updates sequentially keeps `go.mod`/`go.sum` writes race-free while the slow network downloads run in parallel. The whole upgrade phase is bounded by a 10-minute deadline, and `Ctrl+C` cancels it immediately. Modules replaced through a `replace` directive in `go.mod` are skipped and listed on the skipped screen instead of being offered an upgrade that would have no effect.
 
 ## Loading and skipped dependencies
 
@@ -166,8 +166,8 @@ Search: golang.org/x█
 
 Search finds what you meant without the full path — `redis` matches
 `github.com/redis/go-redis/v9`, `x/sync` matches `golang.org/x/sync`,
-and `GOLANG.ORG/X` matches all three `golang.org/x/*` modules. Paths
-whose segment starts with the query rank first:
+and `GOLANG.ORG/X` matches all three `golang.org/x/*` modules. Matches
+that appear earlier in the module path rank first:
 
 ```text
 Search: redis█
@@ -220,13 +220,13 @@ When updates are listed, `goup` checks each installed version against the offici
 ```
 
 - Dependencies with vulnerabilities are sorted to the top; the rest keep the normal order.
-- The header summarizes how many updates contain security fixes, by severity.
+- The header summarizes how many dependencies are vulnerable, by severity.
 - Nothing is ever pre-selected — the user stays in control.
 - Pressing `d` on a dependency opens a detail view listing every vulnerability with its ID, severity, fixed version, and whether the available upgrade resolves it. The tool compares against the concrete fixed version, so it can also warn when the latest version is still affected or when no fixed version exists.
 - If the vulnerability database cannot be reached, affected rows show `⚠ security check failed` instead of a clean bill of health. A failed check is never presented as "no known issues".
 - Vulnerabilities found at the module level are labeled *known vulnerabilities*: the lightweight scan does not analyze reachability. A future deep scan (govulncheck-style call graph analysis) will distinguish code that is actually called by your application.
-- Checks touch public modules only by module path and version — no source code or project contents are sent anywhere. Modules that cannot be hosted publicly (dotless first path element) are skipped and shown as `private module: not checked`.
-- Results are cached on disk for 24 hours (`~/Library/Caches/goup` / `~/.cache/goup` on Linux) so repeated runs stay fast.
+- Checks send only module paths and versions — no source code or project contents. Modules whose first path element has no dot (e.g. `corp/internal`) are skipped automatically and shown as `private module: not checked`. Modules hosted on dotted public domains are treated as public even if the repository itself is private, because that cannot be determined locally; use `--no-security` if no module paths may leave the machine.
+- Results are cached on disk for 24 hours (`~/Library/Caches/goup/vulndb` / `~/.cache/goup/vulndb` on Linux) so repeated runs stay fast; expired entries are removed on access.
 
 The severity badge vocabulary is `🔴 CRITICAL`, `🟠 HIGH`, `🟡 MEDIUM`, `🔵 LOW`, `⚪ UNKNOWN` (severity not provided by the database — never guessed), and `✓` for no known issues.
 
@@ -319,5 +319,6 @@ go build \
 4. Sorts direct dependencies before indirect dependencies.
 5. Checks each installed version for known vulnerabilities (unless `--no-security`), with per-module timeouts.
 6. Presents available updates in the terminal UI, with vulnerable dependencies first.
-7. Runs `go get <module>@<version>` for each confirmed selection.
-8. Runs `go mod tidy` to clean up module files.
+7. Prefetches all confirmed `module@version` targets concurrently with one `go mod download -json` command, reporting per-module download failures individually.
+8. Runs `go get <module>@<version>` for each confirmed selection whose download succeeded.
+9. Runs `go mod tidy` to clean up module files when at least one upgrade succeeded.

@@ -115,7 +115,7 @@ func cvssBaseScore(vector string) (float64, bool) {
 	if scope == "C" {
 		score *= 1.08
 	}
-	return round1(min10(score)), true
+	return roundup(min10(score)), true
 }
 
 // min10 clamps a CVSS score to 10.0.
@@ -126,7 +126,17 @@ func min10(v float64) float64 {
 	return v
 }
 
-// round1 rounds to one decimal place per the CVSS specification.
-func round1(v float64) float64 {
-	return float64(int(v*10+0.5)) / 10
+// roundup implements the CVSS v3.1 Roundup function: it returns the smallest
+// number with one decimal place that is greater than or equal to v. It uses
+// the integer arithmetic prescribed by the specification appendix to avoid
+// floating-point edge cases.
+func roundup(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	intInput := math.Round(v * 100000)
+	if math.Mod(intInput, 10000) == 0 {
+		return intInput / 100000
+	}
+	return (math.Floor(intInput/10000) + 1) / 10
 }

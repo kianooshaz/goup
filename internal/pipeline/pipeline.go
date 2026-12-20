@@ -1,7 +1,7 @@
 // Package pipeline orchestrates dependency discovery and the security
-// check as a background phase, emitting progress events and a final
-// structured result. The Bubble Tea UI drives it through commands and
-// messages and never blocks on discovery itself.
+// check as a background phase, emitting progress and a final structured
+// result as a single stream of events. The Bubble Tea UI drives it through
+// commands and messages and never blocks on discovery itself.
 package pipeline
 
 import (
@@ -33,8 +33,7 @@ func (s Stage) String() string {
 	}
 }
 
-// Progress is a snapshot of what the pipeline is doing right now, sent
-// to the UI as a message. Operations are cheap to render.
+// Progress is a snapshot of what the pipeline is doing right now.
 type Progress struct {
 	Stage  Stage
 	Module string // module currently being processed, if any
@@ -44,16 +43,47 @@ type Progress struct {
 
 // Result is the structured outcome of the whole pipeline.
 type Result struct {
-	// Dependencies with available updates.
-	Dependencies []module.Dependency
-	// Modules that could not be processed, isolated per module.
+	// Items are the dependencies with available updates, each paired with
+	// its security status and fix assessment. Statuses are aligned with
+	// their dependency by construction. When SecurityDisabled is true the
+	// Status field is the zero value.
+	Items []security.DependencyStatus
+	// Skipped records modules that could not be processed, isolated per
+	// module.
 	Skipped []module.SkippedDependency
-	// Security statuses aligned by index with Dependencies; nil when the
-	// security check is disabled.
-	Security []security.DependencyStatus
-	// SecurityFailed reports whether the security check could not run at
-	// all (e.g. disabled by flag).
+	// SecurityDisabled reports whether the security check was skipped
+	// (disabled by flag or no checker configured).
 	SecurityDisabled bool
+}
+
+// Options configures a pipeline run.
+type Options struct {
+	// IncludeIndirect includes indirect dependencies in the result.
+	IncludeIndirect bool
+	// SecurityOn enables the vulnerability check when a checker is set.
+	SecurityOn bool
+}
+
+// EventKind identifies what an Event carries.
+type EventKind int
+
+const (
+	// EventProgress carries a Progress snapshot.
+	EventProgress EventKind = iota
+	// EventResult carries the terminal Result. It is the last event.
+	EventResult
+	// EventError carries a terminal error. It is the last event.
+	EventError
+)
+
+// Event is one message on the pipeline stream. Exactly one terminal event
+// (EventResult or EventError) is produced per run; all other events are
+// EventProgress.
+type Event struct {
+	Kind     EventKind
+	Progress Progress
+	Result   Result
+	Err      error
 }
 
 // Pipeline ties discovery and the security check together.
@@ -67,65 +97,73 @@ func New(discoverer *module.Discoverer, checker *security.Checker) *Pipeline {
 	return &Pipeline{discoverer: discoverer, checker: checker}
 }
 
-// Run executes the pipeline synchronously, sending Progress snapshots on
-// progress as work advances, and the final Result on results. Exactly one
-// Result is sent; progress is closed when Run returns. Failures are
-// isolated per module: a module that cannot be discovered or checked is
-// skipped while everything else continues. Only a fatal failure (go
-// itself unusable, context cancelled) produces an error. securityOn=false
-// skips the security phase entirely.
-func (p *Pipeline) Run(ctx context.Context, includeIndirect bool, securityOn bool, progress chan<- Progress, results chan<- Result, errs chan<- error) {
-	defer close(progress)
+// Run executes the pipeline in a background goroutine and returns a channel
+// of events. Progress events precede exactly one terminal event, and the
+// channel is closed when the run finishes. Failures are isolated per
+// module: a module that cannot be discovered or checked is skipped while
+// everything else continues. Only a fatal failure (go itself unusable,
+// context cancelled) produces an EventError. Cancelling ctx stops work and
+// unblocks the goroutine even if the consumer stops reading.
+func (p *Pipeline) Run(ctx context.Context, opts Options) <-chan Event {
+	events := make(chan Event, 16)
+	go func() {
+		defer close(events)
+		p.run(ctx, opts, events)
+	}()
+	return events
+}
 
-	// send emits a progress snapshot, abandoning it if the context ends.
-	send := func(pr Progress) {
+func (p *Pipeline) run(ctx context.Context, opts Options, out chan<- Event) {
+	// emit prefers an immediate buffered send so progress and the terminal
+	// event are not dropped merely because the context ended at the same
+	// moment; if the buffer is full it waits for either space or cancellation.
+	emit := func(ev Event) bool {
 		select {
-		case progress <- pr:
-		case <-ctx.Done():
-		}
-	}
-
-	// deliver puts exactly one outcome on results or errs. The channels
-	// are buffered by the contract; if the consumer vanished the context
-	// decides — the outcome is dropped rather than blocking forever.
-	deliver := func(res Result, err error) {
-		if err != nil {
-			select {
-			case errs <- err:
-				return
-			default:
-			}
-			<-ctx.Done()
-			return
-		}
-		select {
-		case results <- res:
-			return
+		case out <- ev:
+			return true
 		default:
 		}
-		<-ctx.Done()
+		select {
+		case out <- ev:
+			return true
+		case <-ctx.Done():
+			select {
+			case out <- ev:
+				return true
+			default:
+				return false
+			}
+		}
 	}
 
-	send(Progress{Stage: StageReading})
+	sendProgress := func(pr Progress) {
+		emit(Event{Kind: EventProgress, Progress: pr})
+	}
 
-	disc, err := p.discoverer.Discover(ctx, includeIndirect)
+	sendProgress(Progress{Stage: StageReading})
+
+	disc, err := p.discoverer.Discover(ctx, opts.IncludeIndirect)
 	if err != nil {
-		deliver(Result{}, err)
+		emit(Event{Kind: EventError, Err: err})
 		return
 	}
 	skipped := disc.Skipped
-	send(Progress{Stage: StageReading, Done: 1, Total: 1})
+	sendProgress(Progress{Stage: StageReading, Done: 1, Total: 1})
 
-	if p.checker == nil || !securityOn {
-		deliver(Result{
-			Dependencies:     disc.Dependencies,
+	if p.checker == nil || !opts.SecurityOn {
+		items := make([]security.DependencyStatus, len(disc.Dependencies))
+		for i, d := range disc.Dependencies {
+			items[i] = security.DependencyStatus{Dependency: d}
+		}
+		emit(Event{Kind: EventResult, Result: Result{
+			Items:            items,
 			Skipped:          skipped,
 			SecurityDisabled: true,
-		}, nil)
+		}})
 		return
 	}
 
-	send(Progress{Stage: StageSecurity, Total: len(disc.Dependencies)})
+	sendProgress(Progress{Stage: StageSecurity, Total: len(disc.Dependencies)})
 
 	requests := make([]security.Request, len(disc.Dependencies))
 	for i, d := range disc.Dependencies {
@@ -133,17 +171,16 @@ func (p *Pipeline) Run(ctx context.Context, includeIndirect bool, securityOn boo
 	}
 
 	statuses := p.checker.CheckAllWithProgress(ctx, requests, func(done, total int, mod string) {
-		send(Progress{Stage: StageSecurity, Module: mod, Done: done, Total: total})
+		sendProgress(Progress{Stage: StageSecurity, Module: mod, Done: done, Total: total})
 	})
 
 	items := security.EnrichWithStatuses(disc.Dependencies, statuses)
 
-	send(Progress{Stage: StageDone})
-	deliver(Result{
-		Dependencies: disc.Dependencies,
-		Skipped:      skipped,
-		Security:     items,
-	}, nil)
+	sendProgress(Progress{Stage: StageDone})
+	emit(Event{Kind: EventResult, Result: Result{
+		Items:   items,
+		Skipped: skipped,
+	}})
 }
 
 // Deadline is the overall discovery bound. Individual dependency checks

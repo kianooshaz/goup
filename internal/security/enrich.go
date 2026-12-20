@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/kianooshaz/goup/internal/module"
 )
@@ -23,7 +24,14 @@ type DependencyStatus struct {
 func EnrichWithStatuses(deps []module.Dependency, statuses []Status) []DependencyStatus {
 	result := make([]DependencyStatus, len(deps))
 	for i, d := range deps {
-		s := statuses[i]
+		var s Status
+		if i < len(statuses) {
+			s = statuses[i]
+		} else {
+			// Missing status must look like a failed check, never like a
+			// clean bill of health.
+			s = Status{Checked: false, Err: fmt.Errorf("%w: missing security status", ErrUnavailable)}
+		}
 		fix := FixUnknown
 		if s.CheckedOK() {
 			fix = AssessFix(d.CurrentVersion, d.LatestVersion, s.Vulnerabilities)

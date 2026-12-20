@@ -63,6 +63,59 @@ func TestClassifyUpdate(t *testing.T) {
 	}
 }
 
+func TestClassifyUpdateFallbackPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		current string
+		latest  string
+		want    UpdateType
+	}{
+		{"fallback minor without v prefix", "1.2.3", "1.3.0", UpdateMinor},
+		{"fallback patch without v prefix", "1.2.3", "1.2.4", UpdatePatch},
+		{"fallback major without v prefix", "1.2.3", "2.0.0", UpdateMajor},
+		{"fallback same version unknown", "1.2.3", "1.2.3", UpdateUnknown},
+		{"fallback pseudo current unknown", "0.0.0-20230101123456-abcdef123456", "1.0.0", UpdateUnknown},
+		{"fallback pseudo latest unknown", "1.0.0", "v0.0.0-20230101123456-abcdef123456", UpdateUnknown},
+		{"fallback invalid current unknown", "not-a-version", "1.0.0", UpdateUnknown},
+		{"fallback pre-release stripped", "1.2.3-alpha", "1.2.4-beta", UpdatePatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ClassifyUpdate(tt.current, tt.latest); got != tt.want {
+				t.Errorf("ClassifyUpdate(%q, %q) = %v, want %v", tt.current, tt.latest, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseVersionPartsOddInputs(t *testing.T) {
+	tests := []struct {
+		version string
+		wantM   int
+		wantN   int
+		wantP   int
+	}{
+		{"V1.2.3", 1, 2, 3},
+		{"v1..3", 1, -1, 3},
+		{"v.1.2", -1, 1, 2},
+		{"v1.a.3", 1, -1, 3},
+		{"v1.2.x", 1, 2, -1},
+		{"v1.2.3.4.5", 1, 2, -1},
+		{"v1.2.3-rc.1", 1, 2, 3},
+		{"v1.2.3+meta", 1, 2, 3},
+		{"v999999999999999999999999.0.0", -1, 0, 0}, // int overflow -> invalid
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			m, n, p := parseVersionParts(tt.version)
+			if m != tt.wantM || n != tt.wantN || p != tt.wantP {
+				t.Errorf("parseVersionParts(%q) = (%d,%d,%d), want (%d,%d,%d)",
+					tt.version, m, n, p, tt.wantM, tt.wantN, tt.wantP)
+			}
+		})
+	}
+}
+
 func TestParseVersionParts(t *testing.T) {
 	tests := []struct {
 		version   string

@@ -54,16 +54,18 @@ func (c *DiskCache) Get(module, version string) ([]Vulnerability, bool) {
 	if c == nil || c.dir == "" {
 		return nil, false
 	}
-	data, err := os.ReadFile(c.key(module, version))
+	path := c.key(module, version)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
 	var entry cacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
-		_ = os.Remove(c.key(module, version))
+		_ = os.Remove(path)
 		return nil, false
 	}
 	if time.Since(entry.FetchedAt) > c.ttl {
+		_ = os.Remove(path)
 		return nil, false
 	}
 	return entry.Vulns, true
@@ -86,12 +88,26 @@ func (c *DiskCache) Put(module, version string, vulns []Vulnerability) {
 		return
 	}
 	path := c.key(module, version)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// A unique temp file avoids collisions between concurrent goup
+	// processes writing the same key. Atomic rename prevents readers from
+	// seeing partial writes.
+	f, err := os.CreateTemp(c.dir, ".goup-cache-*")
+	if err != nil {
 		return
 	}
-	// Atomic rename prevents readers from seeing partial writes.
-	_ = os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // DefaultCachePath returns the default cache directory for goup.

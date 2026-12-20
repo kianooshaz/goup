@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -30,50 +31,94 @@ type Config struct {
 	NoSecurity bool // --no-security: skip the vulnerability check
 }
 
+// stdinFile is the part of *os.File used to detect an interactive terminal.
+type stdinFile interface {
+	Stat() (os.FileInfo, error)
+}
+
+// env holds the process dependencies of Run so the CLI workflow can be
+// tested with fakes without touching real stdio, the filesystem or the TUI.
+type env struct {
+	stdin     stdinFile
+	stdout    io.Writer
+	stderr    io.Writer
+	getwd     func() (string, error)
+	newRunner func() runner.CommandRunner
+	runTUI    func(*tui.Model) error
+}
+
+func defaultEnv() env {
+	return env{
+		stdin:     os.Stdin,
+		stdout:    os.Stdout,
+		stderr:    os.Stderr,
+		getwd:     os.Getwd,
+		newRunner: func() runner.CommandRunner { return runner.NewOSCommandRunner() },
+		runTUI: func(m *tui.Model) error {
+			p := tea.NewProgram(m, tea.WithAltScreen())
+			_, err := p.Run()
+			return err
+		},
+	}
+}
+
 // Run parses CLI flags and runs the goup workflow. The TUI starts
 // immediately in a loading state while discovery and the security check
 // run in the background; a failure to check one dependency never stops
 // the rest.
 func Run(args []string) int {
+	return run(args, defaultEnv())
+}
+
+func run(args []string, e env) int {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
-		fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+		fmt.Fprintf(e.stderr, "✗ %v\n", err)
 		return 1
 	}
 
 	if cfg.ShowVer {
-		fmt.Printf("goup %s\n", Version)
+		fmt.Fprintf(e.stdout, "goup %s\n", Version)
 		return 0
 	}
 
 	workDir := cfg.Dir
 	if workDir == "" {
-		workDir, _ = os.Getwd()
+		var err error
+		workDir, err = e.getwd()
+		if err != nil {
+			fmt.Fprintf(e.stderr, "✗ Unable to determine the current directory: %v\n", err)
+			return 1
+		}
 	}
 
 	// Check that go.mod exists.
-	if _, err := os.Stat(filepath.Join(workDir, "go.mod")); os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "✗ No go.mod found in the current directory.\n\n")
-		fmt.Fprintf(os.Stderr, "  goup must be run inside a Go module.\n")
+	if _, err := os.Stat(filepath.Join(workDir, "go.mod")); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintf(e.stderr, "✗ No go.mod found in %s.\n\n", workDir)
+			fmt.Fprintf(e.stderr, "  goup must be run inside a Go module.\n")
+		} else {
+			fmt.Fprintf(e.stderr, "✗ Cannot access %s: %v\n", filepath.Join(workDir, "go.mod"), err)
+		}
 		return 1
 	}
 
 	// Check if stdin is a terminal before starting the TUI. A failed Stat
 	// means we cannot prove it is one, so treat it as non-interactive
 	// rather than dereferencing a nil FileInfo.
-	stat, err := os.Stdin.Stat()
-	if err != nil || (stat.Mode()&os.ModeCharDevice) == 0 {
-		fmt.Fprintf(os.Stderr, "✗ Interactive mode requires a terminal.\n\n")
-		fmt.Fprintf(os.Stderr, "  Run goup in an interactive terminal session.\n")
+	stat, err := e.stdin.Stat()
+	if err != nil || stat == nil || (stat.Mode()&os.ModeCharDevice) == 0 {
+		fmt.Fprintf(e.stderr, "✗ Interactive mode requires a terminal.\n\n")
+		fmt.Fprintf(e.stderr, "  Run goup in an interactive terminal session.\n")
 		return 1
 	}
 
 	// Build the pipeline: discovery + optional security check. The mode
 	// decides both whether the check runs and how the list is presented.
-	cmdRunner := runner.NewOSCommandRunner()
+	cmdRunner := e.newRunner()
 	disc := module.NewDiscoverer(cmdRunner, workDir)
 
 	mode := securityMode(cfg)
@@ -92,9 +137,8 @@ func Run(args []string) int {
 	// screen renders immediately and stays responsive.
 	model.SetInitCmd(model.StartPipeline(pipe, cfg.Indirect))
 
-	p := tea.NewProgram(model, tea.WithAltScreen())
-	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "✗ TUI error: %v\n", err)
+	if err := e.runTUI(model); err != nil {
+		fmt.Fprintf(e.stderr, "✗ TUI error: %v\n", err)
 		return 1
 	}
 

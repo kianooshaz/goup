@@ -15,12 +15,14 @@ import (
 // newSearchModel builds a model with the given module paths and no
 // security data, ready for list-screen interaction.
 func newSearchModel(paths ...string) *Model {
-	deps := make([]module.Dependency, len(paths))
+	items := make([]security.DependencyStatus, len(paths))
 	for i, p := range paths {
-		deps[i] = module.Dependency{Path: p, CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"}
+		items[i] = security.DependencyStatus{
+			Dependency: module.Dependency{Path: p, CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"},
+		}
 	}
 	m := NewModel(nil, SecurityOff)
-	m.deps = deps
+	m.items = items
 	m.screen = screenList
 	m.rebuildVisible()
 	return m
@@ -30,9 +32,13 @@ func newSearchModel(paths ...string) *Model {
 // security data under the requested security mode.
 func newModelWithSecurity(deps []module.Dependency, sec []security.DependencyStatus, mode SecurityMode) *Model {
 	m := NewModel(nil, mode)
-	m.deps = deps
 	if sec != nil {
-		m.security = sec
+		m.items = sec
+	} else {
+		m.items = make([]security.DependencyStatus, len(deps))
+		for i, d := range deps {
+			m.items[i] = security.DependencyStatus{Dependency: d}
+		}
 	}
 	m.screen = screenList
 	m.rebuildVisible()
@@ -63,7 +69,7 @@ func key(s string) tea.KeyMsg {
 func visiblePaths(m *Model) []string {
 	out := make([]string, len(m.visible))
 	for i, idx := range m.visible {
-		out[i] = m.deps[idx].Path
+		out[i] = m.items[idx].Dependency.Path
 	}
 	return out
 }
@@ -153,7 +159,7 @@ func TestSearchSubstring(t *testing.T) {
 	m.handleListKey(key("/"))
 	m.handleSearchKey(key("redis"))
 
-	if len(m.visible) != 1 || m.deps[m.visible[0]].Path != "github.com/redis/go-redis/v9" {
+	if len(m.visible) != 1 || m.items[m.visible[0]].Dependency.Path != "github.com/redis/go-redis/v9" {
 		t.Errorf("substring search failed: %s", joinPaths(m))
 	}
 }
@@ -163,7 +169,7 @@ func TestSearchPathSegment(t *testing.T) {
 	m.handleListKey(key("/"))
 	m.handleSearchKey(key("x/sync"))
 
-	if len(m.visible) != 1 || m.deps[m.visible[0]].Path != "golang.org/x/sync" {
+	if len(m.visible) != 1 || m.items[m.visible[0]].Dependency.Path != "golang.org/x/sync" {
 		t.Errorf("x/sync should match only golang.org/x/sync: %s", joinPaths(m))
 	}
 }
@@ -175,7 +181,7 @@ func TestSearchExactMatchRanksFirst(t *testing.T) {
 
 	// Both match as substrings, but the path whose segment starts with the
 	// query ranks first.
-	if m.deps[m.visible[0]].Path != "github.com/redis/go-redis/v9" {
+	if m.items[m.visible[0]].Dependency.Path != "github.com/redis/go-redis/v9" {
 		t.Errorf("prefix match should rank first: %s", joinPaths(m))
 	}
 }
@@ -289,6 +295,22 @@ func TestSearchBackspaceRemovesCharacter(t *testing.T) {
 	}
 }
 
+func TestBackspaceKeepsCursorPosition(t *testing.T) {
+	m := newSearchModel("github.com/alpha", "github.com/alpine", "github.com/beta")
+	m.handleListKey(key("/"))
+	m.handleSearchKey(key("a"))
+	m.handleSearchKey(key("down"))
+
+	m.handleSearchKey(key("backspace"))
+
+	if m.query != "" {
+		t.Fatalf("query = %q, want empty", m.query)
+	}
+	if m.cursor != 1 {
+		t.Errorf("backspace should keep the cursor in place, got %d", m.cursor)
+	}
+}
+
 func TestSearchLiveFilteringPerKeystroke(t *testing.T) {
 	m := newSearchModel("golang.org/x/net", "golang.org/x/sync", "github.com/gin")
 	m.handleListKey(key("/"))
@@ -302,7 +324,7 @@ func TestSearchLiveFilteringPerKeystroke(t *testing.T) {
 	for _, c := range ".org/x/net" {
 		m.handleSearchKey(key(string(c)))
 	}
-	if len(m.visible) != 1 || m.deps[m.visible[0]].Path != "golang.org/x/net" {
+	if len(m.visible) != 1 || m.items[m.visible[0]].Dependency.Path != "golang.org/x/net" {
 		t.Errorf("live filter after full query: %s", joinPaths(m))
 	}
 }
@@ -424,7 +446,7 @@ func TestSearchSpaceTogglesSelectionNotQuery(t *testing.T) {
 	if m.query != "" {
 		t.Errorf("space should not alter the query, query = %q", m.query)
 	}
-	if !m.selected[0] {
+	if !m.isSelected(0) {
 		t.Error("space should toggle selection while searching")
 	}
 }
@@ -465,16 +487,16 @@ func TestSelectionSurvivesSearchRoundTrip(t *testing.T) {
 	if len(m.visible) != 4 {
 		t.Fatalf("full list should be restored, got %s", joinPaths(m))
 	}
-	if !m.selected[0] {
+	if !m.isSelected(0) {
 		t.Error("selection on pkg-alpha lost across filtering")
 	}
-	if !m.selected[1] {
+	if !m.isSelected(1) {
 		t.Error("selection on pkg-beta lost across filtering")
 	}
-	if !m.selected[2] {
+	if !m.isSelected(2) {
 		t.Error("selection on pkg-gamma lost across filtering")
 	}
-	if !m.selected[3] {
+	if !m.isSelected(3) {
 		t.Error("selection made inside filtered view not persisted")
 	}
 }
@@ -491,10 +513,9 @@ func TestSelectionKeyedByDependencyNotPosition(t *testing.T) {
 	// After clearing, bbb may no longer be at row 1 — selection must
 	// still point at the dependency.
 	found := false
-	for i, idx := range m.visible {
-		if m.deps[idx].Path == "github.com/bbb" {
-			found = m.selected[idx]
-			_ = i
+	for _, idx := range m.visible {
+		if m.items[idx].Dependency.Path == "github.com/bbb" {
+			found = m.isSelected(idx)
 		}
 	}
 	if !found {
@@ -541,7 +562,7 @@ func TestSearchWithSecurityIndicators(t *testing.T) {
 		t.Error("security badge must remain visible on filtered rows")
 	}
 	// The vulnerable dep must still rank first (security ordering intact).
-	if m.deps[m.visible[0]].Path != "golang.org/x/net" {
+	if m.items[m.visible[0]].Dependency.Path != "golang.org/x/net" {
 		t.Errorf("vulnerable dep should rank first under search: %s", joinPaths(m))
 	}
 }
@@ -555,8 +576,8 @@ func TestSearchWithSecurityOnlyMode(t *testing.T) {
 	// Both golang.org deps are vulnerable; github.com/vuln also vulnerable.
 	m := newModelWithSecurity(deps, securityItemsFor(deps, "golang.org/x/net"), SecurityOnly)
 	// Make golang.org/x/clean clean too by rebuilding its status.
-	m.security[1].Status.Vulnerabilities = nil
-	m.security[1].Status.Severity = security.SeverityNone
+	m.items[1].Status.Vulnerabilities = nil
+	m.items[1].Status.Severity = security.SeverityNone
 	m.rebuildVisible()
 
 	m.handleListKey(key("/"))
@@ -566,7 +587,7 @@ func TestSearchWithSecurityOnlyMode(t *testing.T) {
 
 	// Security-only keeps only the vulnerable golang.org dep; the clean
 	// golang.org/x/clean must not appear despite matching the search.
-	if len(m.visible) != 1 || m.deps[m.visible[0]].Path != "golang.org/x/net" {
+	if len(m.visible) != 1 || m.items[m.visible[0]].Dependency.Path != "golang.org/x/net" {
 		t.Fatalf("search must compose with security-only filter: %s", joinPaths(m))
 	}
 }

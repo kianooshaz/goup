@@ -1,12 +1,13 @@
 package security
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const (
@@ -18,8 +19,14 @@ const (
 	// osvEcosystem is the OSV ecosystem identifier for Go modules.
 	osvEcosystem = "Go"
 
-	// osvTimeout bounds a single HTTP round trip to the OSV API.
-	osvTimeout = 10 * time.Second
+	// osvTimeout bounds a single HTTP round trip to the OSV API. It matches
+	// the checker's per-module lookup bound so neither timeout shadows the
+	// other.
+	osvTimeout = perModuleTimeout
+
+	// maxOSVResponseBytes caps how much of a response body is decoded. A
+	// single vulnerability query should never return more than this.
+	maxOSVResponseBytes = 10 << 20 // 10 MiB
 )
 
 // OSVProvider implements Provider against api.osv.dev.
@@ -100,7 +107,7 @@ func (p *OSVProvider) Check(ctx context.Context, module, version string) ([]Vuln
 	if err != nil {
 		return nil, err
 	}
-	return convertVulns(vulns, module), nil
+	return convertVulns(vulns, module, version), nil
 }
 
 // queryOSV performs the HTTP query against the OSV API.
@@ -113,7 +120,7 @@ func (p *OSVProvider) queryOSV(ctx context.Context, module, version string) ([]o
 		return nil, fmt.Errorf("encoding OSV query: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/query", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/query", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("creating OSV request: %w", err)
 	}
@@ -130,7 +137,7 @@ func (p *OSVProvider) queryOSV(ctx context.Context, module, version string) ([]o
 	}
 
 	var parsed osvQueryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOSVResponseBytes)).Decode(&parsed); err != nil {
 		return nil, fmt.Errorf("decoding OSV response: %w", err)
 	}
 	return parsed.Vulns, nil
@@ -141,7 +148,7 @@ func (p *OSVProvider) queryOSV(ctx context.Context, module, version string) ([]o
 // module are dropped. Severity comes from, in order: CVSS vector, vendor
 // string in database_specific, or SeverityUnknown when neither is present
 // — never a guess.
-func convertVulns(vulns []osvVuln, module string) []Vulnerability {
+func convertVulns(vulns []osvVuln, module, version string) []Vulnerability {
 	var result []Vulnerability
 	seen := make(map[string]bool)
 
@@ -158,7 +165,7 @@ func convertVulns(vulns []osvVuln, module string) []Vulnerability {
 			ID:          v.ID,
 			Summary:     v.Summary,
 			Severity:    severityFor(v),
-			FixedIn:     fixedVersion(v, module),
+			FixedIn:     fixedVersion(v, module, version),
 			MoreInfoURL: moreInfoURL(v),
 		}
 		result = append(result, vuln)
@@ -199,9 +206,12 @@ func severityFor(v osvVuln) Severity {
 	return SeverityUnknown
 }
 
-// fixedVersion extracts the first SEMVER fixed event for the queried module
-// from the affected ranges. Empty when no fix is known.
-func fixedVersion(v osvVuln, module string) string {
+// fixedVersion extracts the SEMVER fixed version that applies to the queried
+// version of the module. A record can contain several affected intervals
+// (introduced/fixed pairs), including reintroduced vulnerabilities, so the
+// first fixed event is not necessarily the fix for this version. Empty when
+// no fix is known for the version's interval.
+func fixedVersion(v osvVuln, module, version string) string {
 	for _, a := range v.Affected {
 		if a.Package.Name != module || a.Package.Ecosystem != osvEcosystem {
 			continue
@@ -210,14 +220,45 @@ func fixedVersion(v osvVuln, module string) string {
 			if r.Type != "SEMVER" {
 				continue
 			}
-			for _, e := range r.Events {
-				if e.Fixed != "" {
-					return "v" + strings.TrimPrefix(e.Fixed, "v")
-				}
+			fixed, applies := fixForVersion(r.Events, version)
+			if applies {
+				return fixed
 			}
 		}
 	}
 	return ""
+}
+
+// fixForVersion walks a SEMVER range's ordered events and finds the fixed
+// version for the interval containing version. It returns applies=true when
+// version falls into an affected interval; fixed is empty if that interval
+// has no fixed event (no fix known yet).
+func fixForVersion(events []osvEvent, version string) (fixed string, applies bool) {
+	affected := false
+	started := false
+	for _, e := range events {
+		switch {
+		case e.Introduced != "":
+			started = true
+			affected = versionAtOrAfter(version, e.Introduced)
+		case e.Fixed != "":
+			if !started {
+				// A range without an explicit introduced event is affected
+				// from the beginning.
+				affected = true
+			}
+			if affected {
+				if versionAtOrAfter(version, e.Fixed) {
+					// version is at or past this fix; the interval ended and
+					// a later event may reintroduce the vulnerability.
+					affected = false
+					continue
+				}
+				return "v" + strings.TrimPrefix(e.Fixed, "v"), true
+			}
+		}
+	}
+	return "", affected
 }
 
 // moreInfoURL picks the advisory URL: database_specific first, then the

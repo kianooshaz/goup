@@ -75,6 +75,15 @@ func loadingTestModel() *Model {
 	return NewModel(nil, SecurityOn)
 }
 
+// itemsFromDeps wraps dependencies as items with no security status.
+func itemsFromDeps(deps []module.Dependency) []security.DependencyStatus {
+	items := make([]security.DependencyStatus, len(deps))
+	for i, d := range deps {
+		items[i] = security.DependencyStatus{Dependency: d}
+	}
+	return items
+}
+
 func TestApplyResultTransitionsToList(t *testing.T) {
 	m := loadingTestModel()
 
@@ -82,7 +91,7 @@ func TestApplyResultTransitionsToList(t *testing.T) {
 		{Path: "github.com/a", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"},
 		{Path: "github.com/b", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"},
 	}
-	m.Update(pipelineResultMsg{result: pipeline.Result{Dependencies: deps}})
+	m.Update(pipelineResultMsg{result: pipeline.Result{Items: itemsFromDeps(deps)}})
 
 	if m.screen != screenList {
 		t.Fatalf("result should switch to the list, screen = %v", m.screen)
@@ -114,10 +123,10 @@ func TestApplyResultWithSecurityData(t *testing.T) {
 		{Path: "github.com/vuln", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"},
 	}
 	items := securityItemsFor(deps, "github.com/vuln")
-	m.Update(pipelineResultMsg{result: pipeline.Result{Dependencies: deps, Security: items}})
+	m.Update(pipelineResultMsg{result: pipeline.Result{Items: items}})
 
-	if len(m.security) != 1 || m.security[0].Status.Severity != security.SeverityHigh {
-		t.Errorf("security statuses should be applied: %+v", m.security)
+	if len(m.items) != 1 || m.items[0].Status.Severity != security.SeverityHigh {
+		t.Errorf("security statuses should be applied: %+v", m.items)
 	}
 	// Security-first ordering and badges work as usual after async load.
 	view := m.View()
@@ -129,7 +138,7 @@ func TestApplyResultWithSecurityData(t *testing.T) {
 func TestApplyResultDisabledSecurity(t *testing.T) {
 	m := NewModel(nil, SecurityOn) // requested on, but pipeline disabled it
 	deps := []module.Dependency{{Path: "github.com/a", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"}}
-	m.Update(pipelineResultMsg{result: pipeline.Result{Dependencies: deps, SecurityDisabled: true}})
+	m.Update(pipelineResultMsg{result: pipeline.Result{Items: itemsFromDeps(deps), SecurityDisabled: true}})
 
 	if m.secMode != SecurityOff {
 		t.Errorf("disabled result should switch mode to off, got %v", m.secMode)
@@ -198,7 +207,7 @@ func TestSkippedKeyHiddenWhenNothingSkipped(t *testing.T) {
 
 func TestUpToDateMessageAfterDiscovery(t *testing.T) {
 	m := loadingTestModel()
-	m.Update(pipelineResultMsg{result: pipeline.Result{Dependencies: nil}})
+	m.Update(pipelineResultMsg{result: pipeline.Result{Items: nil}})
 
 	if m.screen != screenList {
 		t.Fatalf("should land on the list, screen = %v", m.screen)
@@ -206,6 +215,41 @@ func TestUpToDateMessageAfterDiscovery(t *testing.T) {
 	view := m.View()
 	if !strings.Contains(view, "up to date") {
 		t.Errorf("empty list should say everything is up to date: %q", view)
+	}
+}
+
+// --- Ctrl+C quits from every screen ---
+
+func TestCtrlCQuitsFromDetailAndSkipped(t *testing.T) {
+	ctrlC := tea.KeyMsg{Type: tea.KeyCtrlC}
+
+	m := newSearchModel("github.com/a")
+	m.screen = screenSkipped
+	if _, cmd := m.Update(ctrlC); cmd == nil {
+		t.Error("ctrl+c must quit from the skipped screen")
+	}
+
+	m.screen = screenDetail
+	if _, cmd := m.Update(ctrlC); cmd == nil {
+		t.Error("ctrl+c must quit from the detail screen")
+	}
+}
+
+func TestCtrlCCancelsAndQuitsDuringUpgrade(t *testing.T) {
+	m := NewModel(nil, SecurityOff)
+	m.screen = screenUpgrading
+	cancelled := false
+	m.cancel = func() { cancelled = true }
+
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !cancelled {
+		t.Error("ctrl+c during upgrade must cancel the running upgrade")
+	}
+	if cmd == nil {
+		t.Error("ctrl+c during upgrade must quit the program")
+	}
+	if m.cancel != nil {
+		t.Error("cancel func should be cleared after cancellation")
 	}
 }
 
@@ -221,7 +265,7 @@ func TestSpinnerTicksOnlyWhileLoading(t *testing.T) {
 
 	// After the result arrives, ticks stop re-arming.
 	m.Update(pipelineResultMsg{result: pipeline.Result{
-		Dependencies: []module.Dependency{{Path: "github.com/a", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"}},
+		Items: itemsFromDeps([]module.Dependency{{Path: "github.com/a", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"}}),
 	}})
 	_, cmd = m.Update(spinner.TickMsg{})
 	if cmd != nil {

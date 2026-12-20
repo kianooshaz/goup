@@ -32,8 +32,19 @@ type Dependency struct {
 	Path           string
 	CurrentVersion string
 	LatestVersion  string
-	Indirect       bool
-	UpdateType     UpdateType
+	// UpdatePath is set only when go reports an available upgrade under a
+	// different module path than Path (usually empty).
+	UpdatePath string
+	Indirect   bool
+	UpdateType UpdateType
+}
+
+// TargetPath returns the module path to pass to `go get` for the upgrade.
+func (d Dependency) TargetPath() string {
+	if d.UpdatePath != "" {
+		return d.UpdatePath
+	}
+	return d.Path
 }
 
 // ByDirectThenPath implements deterministic sorting:
@@ -66,6 +77,13 @@ type GoListModule struct {
 		Path    string `json:"path"`
 		Version string `json:"version"`
 	} `json:"update"`
+	// Replace is set when go.mod replaces this module (e.g. with a local
+	// directory or another version). Such modules are reported as skipped
+	// because go get would not actually change the replacement.
+	Replace *struct {
+		Path    string `json:"path"`
+		Version string `json:"version"`
+	} `json:"replace"`
 	// Error is set when go could not load the module; only reported when
 	// the -e flag is used. Such modules are skipped individually.
 	Error *struct {
