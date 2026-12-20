@@ -2,6 +2,19 @@ package tui
 
 import (
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/kianooshaz/goup/internal/security"
+)
+
+// Layout and column constants, measured in display cells.
+const (
+	defaultWidth       = 80
+	defaultHeight      = 24
+	listChromeHeight   = 10 // lines above/below the scrollable rows
+	minListHeight      = 10
+	depColumnWidth     = 42
+	versionColumnWidth = 12
+	depTypeColumnWidth = 8 // widest label is "indirect"
 )
 
 var (
@@ -11,8 +24,7 @@ var (
 
 	titleStyle = lipgloss.NewStyle().
 			Bold(true).
-			Foreground(lipgloss.Color("#FAFAFA")).
-			Padding(0, 0, 0, 0)
+			Foreground(lipgloss.Color("#FAFAFA"))
 
 	subtitleStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#888888"))
@@ -60,6 +72,19 @@ var (
 	markerError   = "✗"
 	markerSkipped = "○"
 	markerPending = "⟳"
+
+	// severityPalette maps each severity to its badge icon and color. The
+	// list row shows only the worst issue of a dependency; the detail view
+	// breaks it down.
+	severityPalette = map[security.Severity]struct {
+		icon  string
+		color lipgloss.Color
+	}{
+		security.SeverityCritical: {icon: "🔴", color: lipgloss.Color("#FF3B30")},
+		security.SeverityHigh:     {icon: "🟠", color: lipgloss.Color("#FF9500")},
+		security.SeverityMedium:   {icon: "🟡", color: lipgloss.Color("#FFD60A")},
+		security.SeverityLow:      {icon: "🔵", color: lipgloss.Color("#0A84FF")},
+	}
 )
 
 func max(a, b int) int {

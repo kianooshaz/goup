@@ -183,7 +183,7 @@ func TestPipelineProgressReachesTheModel(t *testing.T) {
 // Without it the UI consumes the first progress event and waits forever.
 func TestProgressMessageReArmsReader(t *testing.T) {
 	m := NewModel(nil, SecurityOn)
-	m.pipelineMsgs = make(chan tea.Msg, 1) // non-nil, as StartPipeline leaves it
+	m.pipelineEvents = make(chan pipeline.Event, 1) // non-nil, as StartPipeline leaves it
 
 	_, cmd := m.Update(pipelineProgressMsg{progress: pipeline.Progress{
 		Stage: pipeline.StageSecurity, Done: 3, Total: 7, Module: "github.com/a",
@@ -230,7 +230,7 @@ func TestPipelineSecurityStatusesApplied(t *testing.T) {
 	}
 	// Discovery orders by path, so the vulnerable dep may not be deps[0];
 	// what matters is that it sorts first on screen.
-	if got := m.deps[m.visible[0]].Path; got != "github.com/vuln" {
+	if got := m.items[m.visible[0]].Dependency.Path; got != "github.com/vuln" {
 		t.Errorf("vulnerable dependency should sort first, got %q (visible=%v)", got, m.visible)
 	}
 	view := m.View()
@@ -275,7 +275,7 @@ func TestPipelineSecurityOnlyFiltersAndReports(t *testing.T) {
 	if m.screen != screenList {
 		t.Fatalf("expected the list screen, got %v", m.screen)
 	}
-	if len(m.visible) != 1 || m.deps[m.visible[0]].Path != "github.com/vuln" {
+	if len(m.visible) != 1 || m.items[m.visible[0]].Dependency.Path != "github.com/vuln" {
 		t.Fatalf("security-only should list just the vulnerable dep, got %v", m.visible)
 	}
 	view := m.View()

@@ -1,6 +1,7 @@
 package module
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -85,6 +86,55 @@ func TestFilterIndirect(t *testing.T) {
 	if len(deps) != 3 {
 		t.Errorf("expected 3 deps with indirect included, got %d", len(deps))
 	}
+}
+
+func TestTargetPath(t *testing.T) {
+	if got := (Dependency{Path: "github.com/foo/bar"}).TargetPath(); got != "github.com/foo/bar" {
+		t.Errorf("TargetPath() = %q", got)
+	}
+	if got := (Dependency{Path: "github.com/foo/bar", UpdatePath: "github.com/foo/bar/v2"}).TargetPath(); got != "github.com/foo/bar/v2" {
+		t.Errorf("TargetPath() with UpdatePath = %q", got)
+	}
+}
+
+func TestUpdateTypeUnknownValueString(t *testing.T) {
+	if got := UpdateType(42).String(); got != "unknown" {
+		t.Errorf("unknown UpdateType String() = %q, want unknown", got)
+	}
+}
+
+func TestGoListModuleJSONShape(t *testing.T) {
+	raw := `{
+		"path":"github.com/foo/bar",
+		"version":"v1.0.0",
+		"indirect":true,
+		"main":false,
+		"update":{"path":"github.com/foo/bar","version":"v1.2.0"},
+		"replace":{"path":"../bar","version":"v1.0.1"},
+		"error":{"Err":"load failed"}
+	}`
+	var m GoListModule
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if m.Path != "github.com/foo/bar" || m.Version != "v1.0.0" || !m.Indirect || m.Main {
+		t.Errorf("base fields wrong: %+v", m)
+	}
+	if m.Update == nil || m.Update.Path != "github.com/foo/bar" || m.Update.Version != "v1.2.0" {
+		t.Errorf("update wrong: %+v", m.Update)
+	}
+	if m.Replace == nil || m.Replace.Path != "../bar" || m.Replace.Version != "v1.0.1" {
+		t.Errorf("replace wrong: %+v", m.Replace)
+	}
+	if m.Error == nil || m.Error.Err != "load failed" {
+		t.Errorf("error wrong: %+v", m.Error)
+	}
+}
+
+func TestSortDependenciesEmptyAndNil(t *testing.T) {
+	var nilDeps []Dependency
+	SortDependencies(nilDeps)
+	SortDependencies([]Dependency{})
 }
 
 func TestSelectAllNone(t *testing.T) {

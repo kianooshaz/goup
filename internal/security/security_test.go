@@ -323,13 +323,15 @@ func TestSeverityMapping(t *testing.T) {
 func TestVendorStringMapping(t *testing.T) {
 	m := SeverityMapping{}
 	tests := map[string]Severity{
-		"CRITICAL": SeverityCritical,
-		"HIGH":     SeverityHigh,
-		"MODERATE": SeverityMedium,
-		"MEDIUM":   SeverityMedium,
-		"LOW":      SeverityLow,
-		"weird":    SeverityUnknown,
-		"":         SeverityUnknown,
+		"CRITICAL":      SeverityCritical,
+		"HIGH":          SeverityHigh,
+		"MODERATE":      SeverityMedium,
+		"MEDIUM":        SeverityMedium,
+		"LOW":           SeverityLow,
+		"NONE":          SeverityUnknown,
+		"INFORMATIONAL": SeverityUnknown,
+		"weird":         SeverityUnknown,
+		"":              SeverityUnknown,
 	}
 	for in, want := range tests {
 		if got := m.FromVendorString(in); got != want {
@@ -399,7 +401,7 @@ func TestConvertVulns(t *testing.T) {
 		},
 	}
 
-	vulns := convertVulns(osv, "github.com/gin-gonic/gin")
+	vulns := convertVulns(osv, "github.com/gin-gonic/gin", "v1.8.0")
 	if len(vulns) != 2 {
 		t.Fatalf("expected 2 deduplicated vulns, got %d", len(vulns))
 	}
@@ -432,7 +434,7 @@ func TestConvertVulnsOtherModuleIgnored(t *testing.T) {
 			Ranges:  []osvRange{{Type: "SEMVER", Events: []osvEvent{{Fixed: "1.0.1"}}}},
 		}},
 	}}
-	vulns := convertVulns(osv, "github.com/gin-gonic/gin")
+	vulns := convertVulns(osv, "github.com/gin-gonic/gin", "v1.8.0")
 	if len(vulns) != 0 {
 		t.Errorf("records for other modules must be ignored, got %d", len(vulns))
 	}
@@ -467,5 +469,100 @@ func TestWorstSeverityMixedUnknown(t *testing.T) {
 	got := worstSeverity([]Vulnerability{vulnHigh, vulnUnknownSv})
 	if got != SeverityHigh {
 		t.Errorf("worst = %v, want HIGH", got)
+	}
+}
+
+func TestFixForVersionSelectsApplicableInterval(t *testing.T) {
+	events := []osvEvent{
+		{Introduced: "0"}, {Fixed: "1.2.0"},
+		{Introduced: "1.3.0"}, {Fixed: "1.4.0"},
+	}
+	if got, applies := fixForVersion(events, "v1.1.0"); !applies || got != "v1.2.0" {
+		t.Errorf("v1.1.0: got (%q, %v), want (v1.2.0, true)", got, applies)
+	}
+	if got, applies := fixForVersion(events, "v1.3.5"); !applies || got != "v1.4.0" {
+		t.Errorf("v1.3.5 (reintroduced): got (%q, %v), want (v1.4.0, true)", got, applies)
+	}
+	if _, applies := fixForVersion(events, "v1.2.5"); applies {
+		t.Error("v1.2.5 is between intervals and must not be reported as affected")
+	}
+
+	noFix := []osvEvent{{Introduced: "0"}, {Fixed: "1.2.0"}, {Introduced: "1.3.0"}}
+	if got, applies := fixForVersion(noFix, "v1.3.1"); !applies || got != "" {
+		t.Errorf("reintroduced interval without fix: got (%q, %v), want (\"\", true)", got, applies)
+	}
+}
+
+func TestRoundupMatchesCVSSSpec(t *testing.T) {
+	cases := map[float64]float64{
+		0:    0,
+		6.90: 6.9,
+		4.01: 4.1,
+		4.02: 4.1,
+		8.91: 9.0,
+	}
+	for in, want := range cases {
+		if got := roundup(in); got != want {
+			t.Errorf("roundup(%v) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestCheckAllProgressCountsCachedAndPrivate(t *testing.T) {
+	fp := newFakeProvider()
+	cache := NewDiskCache(t.TempDir())
+	cache.Put("github.com/foo/cached", "v1.0.0", nil)
+
+	c := NewChecker(fp, cache)
+	reqs := []Request{
+		{Module: "corp/private", Version: "v1.0.0"},
+		{Module: "github.com/foo/cached", Version: "v1.0.0"},
+		{Module: "github.com/foo/live", Version: "v1.0.0"},
+	}
+
+	var mu sync.Mutex
+	var reports []struct {
+		done, total int
+		mod         string
+	}
+	statuses := c.CheckAllWithProgress(context.Background(), reqs, func(done, total int, mod string) {
+		mu.Lock()
+		reports = append(reports, struct {
+			done, total int
+			mod         string
+		}{done, total, mod})
+		mu.Unlock()
+	})
+
+	if len(statuses) != 3 {
+		t.Fatalf("expected 3 statuses, got %d", len(statuses))
+	}
+	if len(reports) != len(reqs) {
+		t.Fatalf("expected a progress report per request, got %d", len(reports))
+	}
+	last := reports[len(reports)-1]
+	if last.done != len(reqs) || last.total != len(reqs) {
+		t.Errorf("final progress = %d/%d, want %d/%d", last.done, last.total, len(reqs), len(reqs))
+	}
+	for _, rep := range reports {
+		if rep.total != len(reqs) {
+			t.Errorf("progress total = %d, want %d", rep.total, len(reqs))
+		}
+	}
+}
+
+func TestEnrichMissingStatusIsNotClean(t *testing.T) {
+	deps := []module.Dependency{
+		{Path: "github.com/foo/bar", CurrentVersion: "v1.0.0", LatestVersion: "v1.1.0"},
+	}
+	items := EnrichWithStatuses(deps, nil)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(items))
+	}
+	if items[0].Status.Checked {
+		t.Error("missing status must not be marked checked")
+	}
+	if items[0].Status.Severity == SeverityNone {
+		t.Error("missing status must not look like 'no known issues'")
 	}
 }

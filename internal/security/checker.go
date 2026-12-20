@@ -65,26 +65,43 @@ func (c *Checker) CheckAllWithProgress(ctx context.Context, requests []Request, 
 	}
 
 	var (
-		jobs    []job
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		cacheMu sync.Mutex
+		jobs       []job
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		cacheMu    sync.Mutex
+		progressMu sync.Mutex
 	)
+
+	total := len(requests)
+	completed := 0
+	// report serializes progress callbacks so done is monotonically
+	// increasing even when concurrent workers finish out of order, without
+	// holding mu (which guards statuses) across a potentially blocking
+	// callback.
+	report := func(module string) {
+		if progress == nil {
+			return
+		}
+		progressMu.Lock()
+		completed++
+		done := completed
+		progress(done, total, module)
+		progressMu.Unlock()
+	}
 
 	for i, r := range requests {
 		if IsPrivateModule(r.Module) {
 			statuses[i] = Status{Checked: false, Err: ErrPrivateModule}
+			report(r.Module)
 			continue
 		}
 		if vulns, ok := c.cache.Get(r.Module, r.Version); ok {
 			statuses[i] = newCheckedStatus(vulns)
+			report(r.Module)
 			continue
 		}
 		jobs = append(jobs, job{i, r.Module, r.Version})
 	}
-
-	completed := 0
-	total := len(requests)
 
 	// Bounded concurrency: the OSV API is a shared public service.
 	sem := make(chan struct{}, 8)
@@ -115,16 +132,7 @@ func (c *Checker) CheckAllWithProgress(ctx context.Context, requests []Request, 
 				c.cache.Put(j.module, j.version, vulns)
 				cacheMu.Unlock()
 			}
-			if progress != nil {
-				// Count under the lock, then report outside it: the callback
-				// can block (the pipeline forwards it to a bounded channel),
-				// and holding mu across that would stall every other worker.
-				mu.Lock()
-				completed++
-				done := completed
-				mu.Unlock()
-				progress(done, total, j.module)
-			}
+			report(j.module)
 		}(j)
 	}
 	wg.Wait()
@@ -164,8 +172,12 @@ func newCheckedStatus(vulns []Vulnerability) Status {
 // IsPrivateModule applies a conservative heuristic: module paths whose
 // first element has no dot (e.g. "corp/internal-lib") cannot be hosted on
 // a public module proxy and are almost certainly private or workspace-local.
-// They are skipped rather than sent to an external service. Well-known
-// public hosts are always treated as public.
+// They are skipped rather than sent to an external service.
+//
+// A dotted path is treated as public because there is no reliable local way
+// to know whether a repository on a public host (e.g. a private GitHub
+// repo) is accessible. Users who need a hard privacy guarantee for every
+// module path can disable the security check entirely with --no-security.
 func IsPrivateModule(modulePath string) bool {
 	first := modulePath
 	if i := strings.IndexByte(modulePath, '/'); i >= 0 {

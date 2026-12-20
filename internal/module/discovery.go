@@ -84,7 +84,7 @@ func parseGoListOutput(data []byte) ([]GoListModule, []SkippedDependency) {
 		if err := dec.Decode(&m); err != nil {
 			skipped = append(skipped, SkippedDependency{
 				Path:   "(unknown module)",
-				Reason: fmt.Errorf("malformed module information: %w", err),
+				Reason: fmt.Errorf("malformed module information (remaining output discarded): %w", err),
 			})
 			// The stream is damaged past this point; keep what we have.
 			break
@@ -105,6 +105,11 @@ func convertToDependencies(modules []GoListModule, includeIndirect bool) ([]Depe
 		if m.Main {
 			continue
 		}
+		// Skip indirect dependencies unless requested, including their
+		// load errors: they are not part of the requested view.
+		if m.Indirect && !includeIndirect {
+			continue
+		}
 		// A module that go could not load: skip it, keep going.
 		if m.Error != nil {
 			reason := fmt.Errorf("failed to load module information")
@@ -121,15 +126,26 @@ func convertToDependencies(modules []GoListModule, includeIndirect bool) ([]Depe
 		if m.Update == nil {
 			continue
 		}
-		// Skip indirect dependencies unless requested.
-		if m.Indirect && !includeIndirect {
+		// A replaced module cannot be upgraded with go get: the replace
+		// directive in go.mod would keep overriding the version. Surface
+		// it as skipped instead of offering an upgrade that has no effect.
+		if m.Replace != nil {
+			skipped = append(skipped, SkippedDependency{
+				Path:   m.Path,
+				Reason: fmt.Errorf("module is replaced in go.mod; update or remove the replace directive to upgrade it"),
+			})
 			continue
 		}
 
+		updatePath := ""
+		if m.Update.Path != "" && m.Update.Path != m.Path {
+			updatePath = m.Update.Path
+		}
 		dep := Dependency{
 			Path:           m.Path,
 			CurrentVersion: m.Version,
 			LatestVersion:  m.Update.Version,
+			UpdatePath:     updatePath,
 			Indirect:       m.Indirect,
 			UpdateType:     ClassifyUpdate(m.Version, m.Update.Version),
 		}

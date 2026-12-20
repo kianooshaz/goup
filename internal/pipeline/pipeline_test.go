@@ -52,32 +52,162 @@ func failedModuleJSON(path, errMsg string) string {
 	return fmt.Sprintf(`{"path":%q,"error":{"Err":%q}}`, path, errMsg)
 }
 
-// collect runs the pipeline synchronously and returns everything sent.
+// collect runs the pipeline and drains its event stream.
 func collect(ctx context.Context, p *Pipeline, includeIndirect, securityOn bool) (Result, []Progress, error) {
-	progress := make(chan Progress, 64)
-	results := make(chan Result, 1)
-	errs := make(chan error, 1)
-
+	events := p.Run(ctx, Options{IncludeIndirect: includeIndirect, SecurityOn: securityOn})
+	var res Result
 	var allProgress []Progress
+	var runErr error
+	for ev := range events {
+		switch ev.Kind {
+		case EventProgress:
+			allProgress = append(allProgress, ev.Progress)
+		case EventResult:
+			res = ev.Result
+		case EventError:
+			runErr = ev.Err
+		}
+	}
+	return res, allProgress, runErr
+}
+
+func TestStageString(t *testing.T) {
+	tests := []struct {
+		stage Stage
+		want  string
+	}{
+		{StageReading, "Discovering dependencies..."},
+		{StageSecurity, "Checking for known vulnerabilities..."},
+		{StageDone, "Done"},
+		{Stage(99), "Done"},
+	}
+	for _, tt := range tests {
+		if got := tt.stage.String(); got != tt.want {
+			t.Errorf("Stage(%d).String() = %q, want %q", tt.stage, got, tt.want)
+		}
+	}
+}
+
+func TestRunEventStreamContract(t *testing.T) {
+	f := &fakeRunner{output: moduleJSON("github.com/a", "v1.0.0", "v1.1.0")}
+	p := New(newDiscoverer(f), nil)
+
+	events := p.Run(context.Background(), Options{SecurityOn: true})
+	var kinds []EventKind
+	var last Event
+	for ev := range events {
+		kinds = append(kinds, ev.Kind)
+		last = ev
+	}
+	if len(kinds) < 3 {
+		t.Fatalf("expected progress and terminal events, got %v", kinds)
+	}
+	if kinds[0] != EventProgress {
+		t.Errorf("first event kind = %v, want EventProgress", kinds[0])
+	}
+	terminalCount := 0
+	for i, k := range kinds {
+		if k == EventResult || k == EventError {
+			terminalCount++
+			if i != len(kinds)-1 {
+				t.Errorf("terminal event at index %d is not last (kinds=%v)", i, kinds)
+			}
+		}
+	}
+	if terminalCount != 1 {
+		t.Fatalf("terminal events = %d, want 1 (kinds=%v)", terminalCount, kinds)
+	}
+	if last.Kind != EventResult {
+		t.Errorf("last event kind = %v, want EventResult", last.Kind)
+	}
+	if !last.Result.SecurityDisabled {
+		t.Error("nil checker must mark security disabled")
+	}
+	if len(last.Result.Items) != 1 || last.Result.Items[0].Dependency.Path != "github.com/a" {
+		t.Errorf("items = %+v", last.Result.Items)
+	}
+	if last.Result.Items[0].Status.CheckedOK() {
+		t.Error("disabled security must not produce a checked status")
+	}
+}
+
+func TestRunErrorEventIsTerminal(t *testing.T) {
+	f := &fakeRunner{err: errors.New("go exploded")}
+	p := New(newDiscoverer(f), nil)
+
+	events := p.Run(context.Background(), Options{SecurityOn: false})
+	var sawError bool
+	var kinds []EventKind
+	for ev := range events {
+		kinds = append(kinds, ev.Kind)
+		if ev.Kind == EventError {
+			sawError = true
+			if ev.Err == nil || !strings.Contains(ev.Err.Error(), "go exploded") {
+				t.Errorf("EventError.Err = %v", ev.Err)
+			}
+		}
+	}
+	if !sawError {
+		t.Fatalf("expected EventError, got kinds %v", kinds)
+	}
+	if kinds[len(kinds)-1] != EventError {
+		t.Errorf("error event must be last: %v", kinds)
+	}
+}
+
+func TestRunCancellationClosesStream(t *testing.T) {
+	f := &fakeRunner{delay: 10 * time.Second}
+	p := New(newDiscoverer(f), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	events := p.Run(ctx, Options{SecurityOn: false})
+	cancel()
+
 	done := make(chan struct{})
 	go func() {
-		for pr := range progress {
-			allProgress = append(allProgress, pr)
+		for range events {
 		}
 		close(done)
 	}()
-
-	go p.Run(ctx, includeIndirect, securityOn, progress, results, errs)
-
-	var res Result
-	var runErr error
 	select {
-	case res = <-results:
-	case err := <-errs:
-		runErr = err
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("event stream did not close after cancellation")
 	}
-	<-done
-	return res, allProgress, runErr
+}
+
+func TestRunCancelledAfterBackpressureDoesNotLeak(t *testing.T) {
+	// Many dependencies produce more progress events than the event buffer
+	// holds. With no consumer yet, cancelling must still unblock the
+	// pipeline goroutine and close the stream.
+	var out strings.Builder
+	for i := 0; i < 80; i++ {
+		if i > 0 {
+			out.WriteString("\n")
+		}
+		out.WriteString(moduleJSON(
+			fmt.Sprintf("github.com/foo/mod%02d", i), "v1.0.0", "v1.1.0"))
+	}
+	f := &fakeRunner{output: out.String()}
+	provider := &fakeProvider{vulns: map[string][]security.Vulnerability{}}
+	checker := security.NewChecker(provider, nil)
+	p := New(newDiscoverer(f), checker)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	events := p.Run(ctx, Options{SecurityOn: true})
+	time.Sleep(30 * time.Millisecond) // let the buffer fill
+	cancel()
+
+	drained := make(chan struct{})
+	go func() {
+		for range events {
+		}
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipeline leaked after cancellation with a full buffer")
+	}
 }
 
 // --- Successful discovery ---
@@ -91,8 +221,8 @@ func TestRunSuccessfulDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(res.Dependencies) != 2 {
-		t.Errorf("expected 2 dependencies, got %d", len(res.Dependencies))
+	if len(res.Items) != 2 {
+		t.Errorf("expected 2 dependencies, got %d", len(res.Items))
 	}
 	if len(res.Skipped) != 0 {
 		t.Errorf("expected no skips, got %+v", res.Skipped)
@@ -121,8 +251,8 @@ func TestRunPartialFailureSkipsBadModules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("partial failure must not be a fatal error: %v", err)
 	}
-	if len(res.Dependencies) != 2 {
-		t.Errorf("healthy dependencies must survive: got %d, want 2", len(res.Dependencies))
+	if len(res.Items) != 2 {
+		t.Errorf("healthy dependencies must survive: got %d, want 2", len(res.Items))
 	}
 	if len(res.Skipped) != 1 {
 		t.Fatalf("expected 1 skipped, got %+v", res.Skipped)
@@ -158,8 +288,8 @@ func TestRunMalformedRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("malformed tail must not be fatal: %v", err)
 	}
-	if len(res.Dependencies) != 1 {
-		t.Errorf("earlier dependency should survive: got %d", len(res.Dependencies))
+	if len(res.Items) != 1 {
+		t.Errorf("earlier dependency should survive: got %d", len(res.Items))
 	}
 	if len(res.Skipped) != 1 {
 		t.Errorf("malformed record should be skipped, got %+v", res.Skipped)
@@ -174,13 +304,13 @@ func TestRunIndirectFilter(t *testing.T) {
 	p := New(newDiscoverer(f), nil)
 
 	res, _, _ := collect(context.Background(), p, false, true)
-	if len(res.Dependencies) != 1 {
-		t.Fatalf("indirect should be excluded: %+v", res.Dependencies)
+	if len(res.Items) != 1 {
+		t.Fatalf("indirect should be excluded: %+v", res.Items)
 	}
 
 	res, _, _ = collect(context.Background(), p, true, true)
-	if len(res.Dependencies) != 2 {
-		t.Fatalf("indirect should be included with flag: got %d", len(res.Dependencies))
+	if len(res.Items) != 2 {
+		t.Fatalf("indirect should be included with flag: got %d", len(res.Items))
 	}
 }
 
@@ -219,11 +349,11 @@ func TestRunWithSecurityProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(res.Security) != 2 {
-		t.Fatalf("security statuses should align with deps, got %d", len(res.Security))
+	if len(res.Items) != 2 {
+		t.Fatalf("security statuses should align with deps, got %d", len(res.Items))
 	}
-	if res.Security[0].Status.Severity != security.SeverityHigh {
-		t.Errorf("vulnerability should be attached, got %+v", res.Security[0])
+	if res.Items[0].Status.Severity != security.SeverityHigh {
+		t.Errorf("vulnerability should be attached, got %+v", res.Items[0])
 	}
 
 	// Security progress events must name modules and advance.
@@ -254,7 +384,7 @@ func TestRunSecurityFailureIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("provider failure must not fail the pipeline: %v", err)
 	}
-	for i, item := range res.Security {
+	for i, item := range res.Items {
 		if item.Status.CheckedOK() {
 			t.Errorf("statuses[%d] should record the failure, not look clean", i)
 		}
@@ -273,8 +403,11 @@ func TestRunSecurityOff(t *testing.T) {
 	if !res.SecurityDisabled {
 		t.Error("result should mark security as disabled")
 	}
-	if len(res.Security) != 0 {
-		t.Errorf("no security data should be attached, got %d", len(res.Security))
+	if len(res.Items) != 1 {
+		t.Fatalf("dependencies should still be delivered, got %d", len(res.Items))
+	}
+	if res.Items[0].Status.CheckedOK() {
+		t.Errorf("security status must be empty when disabled, got %+v", res.Items[0].Status)
 	}
 }
 
@@ -297,10 +430,10 @@ func TestRunProviderTimeout(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Errorf("timeout should bound the wait, took %s", elapsed)
 	}
-	if len(res.Security) != 1 {
-		t.Fatalf("expected a status for the slow module, got %d", len(res.Security))
+	if len(res.Items) != 1 {
+		t.Fatalf("expected a status for the slow module, got %d", len(res.Items))
 	}
-	if res.Security[0].Status.CheckedOK() {
+	if res.Items[0].Status.CheckedOK() {
 		t.Error("timed-out module must not look checked/clean")
 	}
 }
@@ -342,10 +475,10 @@ func TestRunAllSecurityChecksFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("all-failed security must still produce results: %v", err)
 	}
-	if len(res.Dependencies) != 2 {
-		t.Errorf("dependencies must still be delivered, got %d", len(res.Dependencies))
+	if len(res.Items) != 2 {
+		t.Errorf("dependencies must still be delivered, got %d", len(res.Items))
 	}
-	for i, item := range res.Security {
+	for i, item := range res.Items {
 		if item.Status.Checked || item.Status.Severity == security.SeverityNone {
 			t.Errorf("statuses[%d] must not present as clean", i)
 		}
@@ -363,8 +496,8 @@ func TestRunAllModulesFailed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("all-skipped discovery must not be fatal: %v", err)
 	}
-	if len(res.Dependencies) != 0 {
-		t.Errorf("expected no dependencies, got %d", len(res.Dependencies))
+	if len(res.Items) != 0 {
+		t.Errorf("expected no dependencies, got %d", len(res.Items))
 	}
 	if len(res.Skipped) != 2 {
 		t.Errorf("expected 2 skips, got %+v", res.Skipped)

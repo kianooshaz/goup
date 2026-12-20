@@ -1,6 +1,10 @@
 package module
 
 import (
+	"strconv"
+	"strings"
+
+	"golang.org/x/mod/module"
 	"golang.org/x/mod/semver"
 )
 
@@ -67,8 +71,7 @@ func ClassifyUpdate(current, latest string) UpdateType {
 
 // fallbackClassify handles edge cases where semver.Canonical fails.
 func fallbackClassify(current, latest string) UpdateType {
-	// If either is a pseudo-version (contains a timestamp), we can't reliably
-	// classify. Just return unknown.
+	// Pseudo-versions are not classified as patch/minor/major.
 	if isPseudoVersion(current) || isPseudoVersion(latest) {
 		return UpdateUnknown
 	}
@@ -93,21 +96,13 @@ func fallbackClassify(current, latest string) UpdateType {
 	return UpdateUnknown
 }
 
-// isPseudoVersion returns true if v looks like a Go pseudo-version
-// (vX.Y.Z-YYYYMMDDHHMMSS-abcdefabcdef).
+// isPseudoVersion reports whether v is a Go module pseudo-version,
+// tolerating a missing "v" prefix.
 func isPseudoVersion(v string) bool {
-	if len(v) < 20 {
-		return false
+	if module.IsPseudoVersion(v) {
+		return true
 	}
-	// Pseudo-versions have a hyphen followed by at least 14 digits (timestamp).
-	// We use a simple heuristic.
-	dashCount := 0
-	for _, c := range v {
-		if c == '-' {
-			dashCount++
-		}
-	}
-	return dashCount >= 2
+	return !strings.HasPrefix(v, "v") && module.IsPseudoVersion("v"+v)
 }
 
 // parseVersionParts attempts to extract major, minor, patch from a version string.
@@ -115,74 +110,45 @@ func isPseudoVersion(v string) bool {
 func parseVersionParts(v string) (major, minor, patch int) {
 	major, minor, patch = -1, -1, -1
 
-	cleaned := v
-	// Strip leading "v" or "V".
-	if len(cleaned) > 0 && (cleaned[0] == 'v' || cleaned[0] == 'V') {
-		cleaned = cleaned[1:]
-	}
+	cleaned := strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
 
 	// Strip pre-release suffix (e.g., "-alpha" from "1.2.3-alpha").
-	if idx := indexByte(cleaned, '-'); idx >= 0 {
+	if idx := strings.IndexByte(cleaned, '-'); idx >= 0 {
 		cleaned = cleaned[:idx]
 	}
 
 	// Strip build metadata.
-	if idx := indexByte(cleaned, '+'); idx >= 0 {
+	if idx := strings.IndexByte(cleaned, '+'); idx >= 0 {
 		cleaned = cleaned[:idx]
 	}
 
-	parts := splitN(cleaned, '.', 3)
-	if len(parts) < 1 {
-		return
-	}
-
-	major = parseInt(parts[0])
+	parts := strings.SplitN(cleaned, ".", 3)
+	major = parseVersionNumber(parts[0])
 	if len(parts) < 2 {
 		return
 	}
-	minor = parseInt(parts[1])
+	minor = parseVersionNumber(parts[1])
 	if len(parts) < 3 {
 		return
 	}
-	patch = parseInt(parts[2])
+	patch = parseVersionNumber(parts[2])
 	return
 }
 
-// indexByte returns the index of the first occurrence of c in s, or -1.
-func indexByte(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
-}
-
-// splitN splits a string by a byte separator, returning at most n parts.
-func splitN(s string, sep byte, n int) []string {
-	var parts []string
-	start := 0
-	for i := 0; i < len(s) && len(parts) < n-1; i++ {
-		if s[i] == sep {
-			parts = append(parts, s[start:i])
-			start = i + 1
-		}
-	}
-	parts = append(parts, s[start:])
-	return parts
-}
-
-// parseInt parses a non-negative integer from a string, returning -1 on failure.
-func parseInt(s string) int {
-	if len(s) == 0 {
+// parseVersionNumber parses a non-negative integer component, returning -1
+// on any non-digit input.
+func parseVersionNumber(s string) int {
+	if s == "" {
 		return -1
 	}
-	n := 0
 	for _, c := range s {
 		if c < '0' || c > '9' {
 			return -1
 		}
-		n = n*10 + int(c-'0')
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return -1
 	}
 	return n
 }

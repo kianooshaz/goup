@@ -9,8 +9,8 @@ import (
 
 // Search state lives entirely in the TUI layer: query is the current
 // search text, searching is true while the input has focus. Filtering
-// operates on the in-memory dependency list only — no discovery, network,
-// or vulnerability-database activity happens per keystroke.
+// operates on the in-memory item list only — no discovery, network, or
+// vulnerability-database activity happens per keystroke.
 
 // enterSearch activates search mode, showing the input line.
 func (m *Model) enterSearch() {
@@ -23,38 +23,42 @@ func (m *Model) enterSearch() {
 // meaning. Global shortcuts resume when search mode exits.
 func (m *Model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
-	case "ctrl+c":
+	case keyCtrlC:
 		return m, tea.Quit
 
-	case "esc":
+	case keyEsc:
 		// Clear the query and exit search mode, restoring the full list.
 		m.searching = false
 		m.setQuery("")
 		return m, nil
 
-	case "enter":
+	case keyEnter:
 		// Exit search mode, keeping the applied filter.
 		m.searching = false
 		return m, nil
 
-	case "backspace", "ctrl+h":
+	case keyBackspace, keyCtrlH:
 		if r := []rune(m.query); len(r) > 0 {
-			m.setQuery(string(r[:len(r)-1]))
+			// Keep the cursor where it is when removing a character:
+			// backspace widens the match set and should not jump the user
+			// back to the top; rebuildVisible clamps it if needed.
+			m.query = string(r[:len(r)-1])
+			m.rebuildVisible()
 		}
 
-	case "up":
+	case keyUp:
 		if m.cursor > 0 {
 			m.cursor--
 			m.ensureCursorVisible()
 		}
 
-	case "down":
+	case keyDown:
 		if m.cursor < len(m.visible)-1 {
 			m.cursor++
 			m.ensureCursorVisible()
 		}
 
-	case " ":
+	case keySpace:
 		// Selection stays available while searching so the user can act
 		// on filtered results directly.
 		m.toggleSelection(m.cursor)
@@ -66,10 +70,6 @@ func (m *Model) handleSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
-
-// rebuildVisible is defined in model.go; the search stage below documents
-// its ordering: security-only filter, then search filter, then security
-// urgency, then prefix ranking — each stable over the previous.
 
 // setQuery replaces the search query and rebuilds the visible list. It also
 // returns the view to the top: a new filter reorders and shortens the list,
@@ -83,53 +83,44 @@ func (m *Model) setQuery(q string) {
 	m.rebuildVisible()
 }
 
-// applySearchFilter appends to dst the indices of deps whose module path
+// applySearchFilter appends to dst the indices of items whose module path
 // contains query (case-insensitive substring). An empty query matches
 // everything.
 func (m *Model) applySearchFilter(dst []int, query string) []int {
 	if query == "" {
-		for i := range m.deps {
+		for i := range m.items {
 			dst = append(dst, i)
 		}
 		return dst
 	}
 	q := strings.ToLower(query)
-	for i := range m.deps {
-		if strings.Contains(strings.ToLower(m.deps[i].Path), q) {
+	for i := range m.items {
+		if strings.Contains(strings.ToLower(m.items[i].Dependency.Path), q) {
 			dst = append(dst, i)
 		}
 	}
 	return dst
 }
 
-// searchRank orders matches by the position of the first occurrence of
-// the query in the path: earlier matches rank higher, so a path whose
-// segment starts with the query beats one where it appears buried deeper
-// ("github.com/redis/go-redis" ranks above "github.com/foo/redis-wrapper"
-// for query "redis"). Deliberately simple — no fuzzy scoring until it
-// proves its UX value; swapping this function for a richer ranker is the
-// only change a future fuzzy search needs.
-func searchRank(query, path string) int {
-	if query == "" {
-		return 0
-	}
-	idx := strings.Index(strings.ToLower(path), query)
-	if idx < 0 {
-		return int(^uint(0) >> 1) // max int: no match sorts last
-	}
-	return idx
-}
-
-// rankBySearch applies the prefix-before-substring ordering to the
-// filtered list. Stable, so equal-rank rows keep their prior order.
+// rankBySearch applies the earlier-match-first ordering to the filtered
+// list. Stable, so equal-rank rows keep their prior order. Paths are
+// lowercased once up front rather than on every sort comparison.
 func (m *Model) rankBySearch(query string) {
 	if query == "" {
 		return
 	}
 	q := strings.ToLower(query)
+	ranks := make(map[int]int, len(m.visible))
+	for _, idx := range m.visible {
+		path := strings.ToLower(m.items[idx].Dependency.Path)
+		if pos := strings.Index(path, q); pos >= 0 {
+			ranks[idx] = pos
+		} else {
+			ranks[idx] = int(^uint(0) >> 1)
+		}
+	}
 	sort.SliceStable(m.visible, func(a, b int) bool {
-		return searchRank(q, m.deps[m.visible[a]].Path) <
-			searchRank(q, m.deps[m.visible[b]].Path)
+		return ranks[m.visible[a]] < ranks[m.visible[b]]
 	})
 }
 

@@ -64,7 +64,9 @@ func (SeverityMapping) FromVendorString(s string) Severity {
 	case "LOW":
 		return SeverityLow
 	case "NONE", "INFORMATIONAL":
-		return SeverityLow
+		// A vulnerability exists, so these labels must not look like a
+		// clean result; also avoid inflating them into a guessed severity.
+		return SeverityUnknown
 	default:
 		return SeverityUnknown
 	}
